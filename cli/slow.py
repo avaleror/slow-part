@@ -20,7 +20,12 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
-FIELDS = ["Outcome", "Owns", "Leave alone", "Sensor", "Lands", "Depends on"]
+FIELDS = ["Outcome", "Owns", "Leave alone", "Sensor", "Lands", "Depends on", "Title", "Gate"]
+GATES = {
+    "me": "you look, then `slow accept`",
+    "pr": "a passing task opens its own PR; you merge",
+    "auto": "a passing task opens its PR and squash-merges once every CI check is green",
+}
 NONE = {"", "none", "no", "n/a", "-"}
 IN_FLIGHT = {"running", "review", "failed"}
 SELF = Path(__file__).resolve()
@@ -78,6 +83,14 @@ def parse_task(text):
 
 def deps_of(task):
     return [slug(d) for d in split_list(task["Depends on"]) if d.lower() not in NONE]
+
+
+def gate_of(task):
+    return (task.get("Gate") or "me").strip().lower() or "me"
+
+
+def title_of(task, key):
+    return task.get("Title", "").strip() or f"{key}: {task['Outcome'][:60]}"
 
 
 def owns_of(task):
@@ -228,6 +241,8 @@ def plan(tasks, state, merged=lambda key: True):
             block(key, "No sensor. This file is a spec until the check has a command.")
         if not owns_of(task):
             block(key, "Owns is empty. Name the files, or the draft.")
+        if gate_of(task) not in GATES:
+            block(key, f"Gate must be one of {', '.join(GATES)}.")
         if len(task["misses"]) >= 2 and status == "draft":
             block(key, "Returned twice. Rewrite TASK.md, then `slow reset " + key + "`.")
 
@@ -255,7 +270,8 @@ def plan(tasks, state, merged=lambda key: True):
             continue
         unmerged = [d for d in deps_of(task) if not merged(d)]
         if unmerged:
-            out["waiting"].append((key, "Accepted but not in HEAD yet: " + ", ".join(unmerged) + ". Merge or pull it first."))
+            out["waiting"].append((key, "Accepted but not in HEAD yet: " + ", ".join(unmerged)
+                                   + ". Merge its PR, pull, then `slow sync --run`."))
             continue
         clash = next((o for o in tasks if o != key and status_of(state, o) in IN_FLIGHT
                       and shared_paths(owns_of(task), owns_of(tasks[o]))), None)
@@ -267,11 +283,20 @@ def plan(tasks, state, merged=lambda key: True):
 
 
 def merged_check(pack):
+    """An accepted task counts as merged when its branch, or its PR's merge commit, is in HEAD.
+    Squash and rebase merges never put the branch itself in HEAD."""
+    def in_head(rev):
+        return git(pack.repo, "merge-base", "--is-ancestor", rev, "HEAD", check=False).returncode == 0
+
     def merged(key):
-        branch = pack.read_state().get(key, {}).get("branch")
-        if not branch:
+        s = pack.read_state().get(key, {})
+        if not s.get("branch"):
             return True
-        return git(pack.repo, "merge-base", "--is-ancestor", branch, "HEAD", check=False).returncode == 0
+        if s.get("pr") and not s.get("merged"):
+            return False  # PR still open: run `slow sync` after the merge
+        if s.get("merge_commit") and in_head(s["merge_commit"]):
+            return True
+        return in_head(s["branch"])
     return merged
 
 
@@ -355,6 +380,8 @@ def cmd_status(pack, args):
             line += f"  outside Owns: {', '.join(s['outside_owns'])}"
         if s.get("misses"):
             line += f"  returns {s['misses']}"
+        if s.get("pr"):
+            line += f"  {'merged' if s.get('merged') else 'PR'} {s['pr']}"
         print(line)
 
 
@@ -398,7 +425,9 @@ def start_task(pack, task, args):
             git(pack.repo, "worktree", "add", "-b", branch, str(wt), base)
     with pack.state() as state:
         s = state.setdefault(key, {})
+        base_branch = git(pack.repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         s.update(status="running", branch=branch, worktree=str(wt), base=base,
+                 base_branch=s.get("base_branch") or base_branch,
                  started=int(time.time()), sensor_tries=0, sensor_exit=None, outside_owns=[])
     pack.event("start", key)
     log = open(pack.task_dir(key) / "worker.log", "a")
@@ -459,7 +488,7 @@ def cmd_worker(pack, args):
     stray = outside_owns(task, changed_files(wt, base))
     if git(wt, "status", "--porcelain").stdout.strip():
         git(wt, "add", "-A")
-        git(wt, "commit", "-q", "-m", f"slow: {key}\n\nWaiting at the gate.", check=False)
+        git(wt, "commit", "-q", "-m", f"{title_of(task, key)}\n\nslow task {key}.", check=False)
     # The final sensor run is the one that counts, whatever the agent said.
     code, sensor = run_sensor(task, wt, args.timeout)
     (d / "sensor.txt").write_text(sensor)
@@ -469,11 +498,73 @@ def cmd_worker(pack, args):
                           outside_owns=stray, finished=int(time.time()), cost_usd=cost)
     pack.event("review" if ok else "failed", key, f"sensor {code}")
     verdict = "ready for the gate" if ok else "FAILED"
+    gate = gate_of(task)
+    after = ""
+    if ok and gate in ("pr", "auto"):
+        after = pass_gate(pack, task, gate)
+        verdict = after.splitlines()[0]
     msg = f"slow: {key} {verdict}\n\n{task['Outcome']}\n\n{sensor[-1500:]}"
     if stray:
         msg += "\n\nOutside Owns: " + ", ".join(stray)
-    msg += f"\n\nslow show {key}"
+    msg += "\n\n" + ("\n".join(after.splitlines()[1:]) if after else f"slow show {key}")
     notify(msg)
+
+
+def open_pr(pack, task, s):
+    """Push the task branch and open a PR against the branch the task started from. Returns its URL."""
+    key = task["slug"]
+    git(pack.repo, "push", "-q", "-u", "origin", s["branch"])
+    base = s.get("base_branch") or git(pack.repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    sensor = (pack.dir / key / "sensor.txt").read_text() if (pack.dir / key / "sensor.txt").exists() else ""
+    body = (f"{task['Outcome']}\n\nSensor, final run by slow:\n```\n{sensor}\n```\n\n"
+            f"Owns: {task['Owns']}\nLeave alone: {task['Leave alone']}\n")
+    out = subprocess.run(["gh", "pr", "create", "--head", s["branch"], "--base", base,
+                          "--title", title_of(task, key), "--body", body],
+                         cwd=pack.repo, capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(f"gh pr create failed: {out.stderr.strip()}")
+    return out.stdout.strip().splitlines()[-1]
+
+
+def wait_for_checks(pack, url):
+    """True only when at least one check ran and all passed. No checks means no auto-merge."""
+    deadline = time.time() + int(os.environ.get("SLOW_CI_TIMEOUT", "3600"))
+    while time.time() < deadline:
+        out = subprocess.run(["gh", "pr", "checks", url, "--watch", "--fail-fast", "--interval", "30"],
+                             cwd=pack.repo, capture_output=True, text=True)
+        if "no checks reported" in (out.stdout + out.stderr).lower():
+            time.sleep(30)  # CI may not have registered yet
+            continue
+        return out.returncode == 0
+    return False
+
+
+def pass_gate(pack, task, gate):
+    """Gate pr or auto for a task whose sensor passed. Returns a verdict line plus details."""
+    key = task["slug"]
+    s = pack.read_state()[key]
+    try:
+        url = open_pr(pack, task, s)
+    except Exception as e:  # leave it at the human gate
+        return f"ready for the gate (PR not opened)\n{e}\nslow accept {key} --pr"
+    if Path(s["worktree"]).exists():
+        git(pack.repo, "worktree", "remove", "--force", s["worktree"], check=False)
+    with pack.state() as state:
+        state[key].update(status="accepted", accepted=int(time.time()), pr=url, gate=gate)
+    pack.event("accept", key, f"gate {gate} {url}")
+    if gate == "pr":
+        return f"PR open, the merge is yours\n{url}"
+    if not wait_for_checks(pack, url):
+        pack.event("ci-failed", key, url)
+        return f"PR open, CI did not pass, not merged\n{url}"
+    method = "--" + os.environ.get("SLOW_MERGE_METHOD", "squash")
+    out = subprocess.run(["gh", "pr", "merge", url, method], cwd=pack.repo, capture_output=True, text=True)
+    if out.returncode != 0:
+        return f"PR open, CI green, merge refused\n{url}\n{out.stderr.strip()[-500:]}"
+    with pack.state() as state:
+        state[key].update(merged=int(time.time()), merge_commit=pr_merge_commit(pack, url))
+    pack.event("merged", key, url)
+    return f"merged after green CI\n{url}\nPull, then `slow run` starts what waited on it."
 
 
 def cmd_hook(pack, args):
@@ -549,21 +640,72 @@ def cmd_accept(pack, args):
     if args.merge:
         git(pack.repo, "merge", "--no-ff", "-m", f"Merge {s['branch']}: {key}", s["branch"])
     if args.pr:
-        git(pack.repo, "push", "-u", "origin", s["branch"])
-        base = git(pack.repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-        body = f"{task['Outcome']}\n\nSensor:\n```\n{(pack.dir / key / 'sensor.txt').read_text()}\n```"
-        subprocess.run(["gh", "pr", "create", "--head", s["branch"], "--base", base,
-                        "--title", f"{key}: {task['Outcome'][:60]}", "--body", body], cwd=pack.repo)
+        try:
+            s["pr"] = open_pr(pack, task, s)
+        except RuntimeError as e:
+            sys.exit(f"slow: {e}")
+        print(s["pr"])
     if Path(s["worktree"]).exists():
         git(pack.repo, "worktree", "remove", "--force", s["worktree"], check=False)
     with pack.state() as state:
         state[key]["status"] = "accepted"
         state[key]["accepted"] = int(time.time())
+        if s.get("pr"):
+            state[key]["pr"] = s["pr"]
     pack.event("accept", key)
     print(f"accepted {key}.")
     nxt = [k for k, _ in plan(pack.tasks(), pack.read_state(), merged_check(pack))["start"]]
     if nxt:
         print("Can start now: " + ", ".join(nxt) + ". Run `slow run`.")
+
+
+def pr_merge_commit(pack, url):
+    out = subprocess.run(["gh", "pr", "view", url, "--json", "mergeCommit"],
+                         cwd=pack.repo, capture_output=True, text=True)
+    try:
+        return (json.loads(out.stdout).get("mergeCommit") or {}).get("oid")
+    except (json.JSONDecodeError, AttributeError):
+        return None
+
+
+def cmd_sync(pack, args):
+    """Settle tasks whose PR is open: merged on GitHub stays accepted and unblocks its
+    dependents, closed without a merge becomes failed. Never touches your checkout."""
+    for key, s in pack.read_state().items():
+        if not s.get("pr") or s.get("merged") or s.get("status") != "accepted":
+            continue
+        out = subprocess.run(["gh", "pr", "view", s["pr"], "--json", "state,mergeCommit"],
+                             cwd=pack.repo, capture_output=True, text=True)
+        try:
+            pr = json.loads(out.stdout) if out.returncode == 0 else {}
+        except json.JSONDecodeError:
+            pr = {}
+        if not pr:
+            print(f"{key}: could not read {s['pr']}: {out.stderr.strip()[-200:]}")
+        elif pr.get("state") == "MERGED":
+            with pack.state() as state:
+                state[key].update(merged=int(time.time()),
+                                  merge_commit=(pr.get("mergeCommit") or {}).get("oid"))
+            pack.event("merged", key, s["pr"])
+            print(f"{key}: merged.")
+        elif pr.get("state") == "CLOSED":
+            with pack.state() as state:
+                state[key].update(status="failed", note="PR closed without a merge.")
+            pack.event("closed", key, s["pr"])
+            print(f"{key}: PR closed without a merge. Marked failed: return or reset it.")
+            notify(f"slow: {key} PR closed without a merge.\n{s['pr']}\n\nslow show {key}")
+        else:
+            print(f"{key}: PR still open. {s['pr']}")
+    state = pack.read_state()
+    merged = merged_check(pack)
+    tasks = pack.tasks()
+    behind = sorted({k for k, t in tasks.items() if status_of(state, k) == "draft"
+                     for d in deps_of(t) if state.get(d, {}).get("merged") and not merged(d)})
+    if behind:
+        branch = git(pack.repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        print(f"Waiting on a pull: {', '.join(behind)}. Run `git pull` on {branch} yourself, then `slow sync --run`.")
+    if args.run:
+        cmd_run(pack, argparse.Namespace(task=[], max=args.max, model=args.model, dry_run=False))
 
 
 def cmd_return(pack, args):
@@ -620,6 +762,8 @@ def cmd_stats(pack, args):
     cost = sum(v.get("cost_usd") or 0 for v in pack.read_state().values())
     print(f"Last {args.days} day(s): {count('start')} started, {count('accept')} accepted, "
           f"{count('return')} returned, {twice} returned twice, {count('failed')} failed sensor.")
+    if count("merged") or count("ci-failed"):
+        print(f"Gate auto: {count('merged')} merged on green CI, {count('ci-failed')} stopped by CI.")
     print(f"Spend recorded for tasks in state: ${cost:.2f}")
     print("If 'returned twice' does not fall week to week, the harness is still waiting on you.")
 
@@ -628,7 +772,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="slow", description="Run the board's task pack: one writer per task, held by its sensor.")
     ap.add_argument("--pack", default=os.environ.get("SLOW_PACK", "."), help="folder with tasks/ (default: current dir)")
     sub = ap.add_subparsers(dest="cmd", required=True,
-                            metavar="{plan,status,run,show,accept,return,reset,stats}")
+                            metavar="{plan,status,run,show,accept,return,reset,sync,stats}")
     sub.add_parser("plan", help="what can start, what waits, what is blocked")
     sub.add_parser("status", help="every task and its state")
     p = sub.add_parser("run", help="start every task that can start")
@@ -650,6 +794,10 @@ def main(argv=None):
     p.add_argument("miss", help="what was wrong, in one line")
     p = sub.add_parser("reset", help="throw away a task's worktree, branch and misses")
     p.add_argument("task")
+    p = sub.add_parser("sync", help="check open PRs: merged unblocks dependents, closed fails the task")
+    p.add_argument("--run", action="store_true", help="then start every task that can start")
+    p.add_argument("--max", type=int, default=int(os.environ.get("SLOW_MAX", "2")))
+    p.add_argument("--model")
     p = sub.add_parser("stats", help="accepts and repeated returns")
     p.add_argument("--days", type=int, default=7)
     p = sub.add_parser("_worker")
@@ -663,7 +811,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     pack = Pack(args.pack)
     handlers = {"plan": cmd_plan, "status": cmd_status, "run": cmd_run, "show": cmd_show,
-                "accept": cmd_accept, "return": cmd_return, "reset": cmd_reset, "stats": cmd_stats,
+                "accept": cmd_accept, "return": cmd_return, "reset": cmd_reset, "sync": cmd_sync, "stats": cmd_stats,
                 "_worker": cmd_worker, "_hook": cmd_hook}
     handlers[args.cmd](pack, args)
 

@@ -32,6 +32,25 @@ slow run                            # the tasks that waited on api-fix start now
 
 You can also write `tasks/<name>/TASK.md` by hand. The board is only one way to make the file.
 
+## Two optional lines in TASK.md
+
+```text
+Title: fix: a failed terminate keeps the lab key (#281)
+Gate: pr
+```
+
+`Title` is the commit subject and the PR title. Repos that squash-merge and cut releases from commit messages need it in their format. Without it, the title is the task name plus the outcome.
+
+`Gate` says how much of the gate you hand over for this task:
+
+| Gate | When the sensor passes |
+|---|---|
+| `me` (default) | Nothing moves until you run `slow accept`. |
+| `pr` | `slow` pushes the branch and opens the PR. You merge. |
+| `auto` | Same, then it waits for CI and squash-merges only when at least one check ran and every check passed. Red CI, or no CI at all, leaves the PR open for you. |
+
+A failed sensor or a write outside Owns always stops at your gate, whatever the Gate line says. Start with `me`. Move a kind of task up a level once `slow stats` shows it coming back clean.
+
 ## What each command does
 
 | Command | What happens |
@@ -40,9 +59,10 @@ You can also write `tasks/<name>/TASK.md` by hand. The board is only one way to 
 | `slow run [task...]` | Creates `../<repo>.slow/<task>` on branch `slow/<task>` from your local HEAD and starts `claude` there in the background. `--max 3` for more writers, `--model sonnet` to pick one, `--dry-run` to look first. |
 | `slow status` | One line per task: draft, running, review, failed, accepted. |
 | `slow show <task>` | The three looks: the outcome line, the sensor output from the final run, the diff stat. `--full` prints the whole diff. |
-| `slow accept <task>` | The gate. Removes the worktree and keeps the branch. `--merge` merges into your current branch, `--pr` pushes and opens a pull request. |
+| `slow accept <task>` | The gate. Removes the worktree and keeps the branch. `--merge` merges into your current branch, `--pr` pushes and opens a pull request against the branch the task started from. |
 | `slow return <task> "miss"` | Writes `Miss: ...` into TASK.md and puts the task back to draft. The next `slow run` continues in the same worktree with the miss in front of the writer. |
 | `slow reset <task>` | Throws away the worktree, the branch and the misses. Use it after you rewrote TASK.md. |
+| `slow sync [--run]` | Asks GitHub about every open PR from `--pr` or a Gate. Merged unblocks the tasks that wait on it. Closed without a merge marks the task failed. It never pulls: when a merge is on GitHub but not in your checkout, it says so and you pull. `--run` then starts whatever can start. |
 | `slow stats` | Started, accepted, returned, returned twice, over the last 7 days. |
 
 ## What holds the writer
@@ -58,7 +78,7 @@ Merge, publish, spend and delete stay with you.
 ## Rules worth knowing
 
 - Two tasks that own the same path never run at the same time. Set Depends on so one waits.
-- A task whose dependency is accepted but not merged into your HEAD waits. With `--pr`, pull after the merge, then `slow run`.
+- A task whose dependency is accepted but not merged into your HEAD waits. With a PR, merge it, pull, then `slow sync --run`. Squash merges work: `sync` records the PR's merge commit, because the task branch itself never lands in HEAD.
 - Two returns and the task blocks. A third try mostly feeds the model its two failed attempts again. Rewrite TASK.md, then `slow reset`.
 - If the same miss comes back on another task, it belongs in AGENTS.md under `# Learned`, or better, in a sensor.
 
@@ -78,6 +98,8 @@ All optional, all environment variables.
 | `SLOW_CLAUDE_ARGS` | `--permission-mode auto` | extra flags for `claude` |
 | `SLOW_CLAUDE_ENV` | none | file with `CLAUDE_CODE_OAUTH_TOKEN` |
 | `SLOW_NOTIFY_ENV` | none | file with the Telegram variables |
+| `SLOW_CI_TIMEOUT` | 3600 | seconds `Gate: auto` waits for CI |
+| `SLOW_MERGE_METHOD` | squash | `squash`, `merge` or `rebase` for `Gate: auto` |
 | `SLOW_PACK` | current dir | where `tasks/` lives |
 
 ## Where things live
