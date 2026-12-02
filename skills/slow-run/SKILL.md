@@ -22,7 +22,11 @@ Leave alone: two limits. Public API, secrets, facts the text must not claim.
 Sensor: one shell command that exits 0 only when the outcome is true.
 Lands: branch slow/<name>
 Depends on: none, or the names of tasks that must be accepted first.
+Title: optional, the commit and PR title in the repo's format, for example `fix: ... (#123)`
+Gate: optional, one of me, pr or auto (me when left out)
 ```
+
+Gate decides what happens when the sensor passes. `pr` opens the PR, `auto` also merges on green CI. Write `pr` or `auto` only when the person chose it for that task or that kind of task. Never pick it yourself. Anything that spends money, deletes, or publishes under the person's name stays at `me`.
 
 Rules that decide whether the pack is any good:
 
@@ -60,6 +64,7 @@ Keep it to what the person needs to decide. Skip the tool log.
 ## 4. After the decision
 
 - Accept: `slow accept <task>` with the flag the person chose (`--merge` or `--pr`). Then `slow run` for what it unblocked.
+- After the person merges a PR: `slow sync`. If it says a pull is pending, tell the person to pull (never pull a shared checkout yourself), then `slow sync --run`.
 - Return: `slow return <task> "<the miss in one line>"`, then `slow run <task>`.
 - After a second return: do not run it again. Rewrite TASK.md with the person, then `slow reset <task>`.
 - If the same miss shows up on two tasks, propose a sensor or a line under `# Learned` in AGENTS.md.

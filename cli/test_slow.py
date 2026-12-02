@@ -82,6 +82,19 @@ def sh(cmd, cwd, env=None):
     return out.stdout
 
 
+class GateRules(unittest.TestCase):
+    def test_gate_defaults_to_me_and_rejects_typos(self):
+        self.assertEqual(slow.gate_of(task("src")), "me")
+        bad = slow.parse_task("Outcome: x\nOwns: src\nSensor: true\nGate: yolo\n")
+        r = slow.plan({"a": bad}, {})
+        self.assertIn("Gate must be", r["blocked"][0][1])
+
+    def test_title_falls_back_to_task_name(self):
+        self.assertEqual(slow.title_of(task("src"), "a"), "a: A person can see the change.")
+        t = slow.parse_task("Outcome: x\nTitle: fix: keep the key (#281)\n")
+        self.assertEqual(slow.title_of(t, "a"), "fix: keep the key (#281)")
+
+
 class EndToEnd(unittest.TestCase):
     """A fake `claude` on PATH writes a file and stops. Exercises run, worker, sensor, show, return, accept."""
 
@@ -110,6 +123,19 @@ class EndToEnd(unittest.TestCase):
         fake.write_text("#!/bin/sh\nmkdir -p src && echo \"${FAKE_TEXT:-hi}\" > src/greet.txt\n"
                         "echo '{\"result\": \"Outcome: wrote it\", \"total_cost_usd\": 0.01}'\n")
         fake.chmod(0o755)
+        origin = self.tmp / "origin.git"
+        sh(["git", "init", "-q", "--bare", str(origin)], self.tmp)
+        sh(["git", "remote", "add", "origin", str(origin)], self.repo)
+        self.gh_log = self.tmp / "gh.log"
+        gh = bin_dir / "gh"
+        gh.write_text("#!/bin/sh\necho \"$*\" >> " + str(self.gh_log) + "\n"
+                      "case \"$1 $2\" in\n"
+                      "  'pr create') echo https://github.com/x/y/pull/7 ;;\n"
+                      "  'pr checks') exit ${FAKE_CHECKS:-0} ;;\n"
+                      "  'pr view') echo '{\"state\": \"'${FAKE_PR_STATE:-OPEN}'\", "
+                      "\"mergeCommit\": {\"oid\": \"'${FAKE_OID:-}'\"}}' ;;\n"
+                      "esac\n")
+        gh.chmod(0o755)
         self.env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
                     "TELEGRAM_TOKEN": "", "SLOW_NOTIFY_ENV": ""}
 
@@ -149,6 +175,88 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(s["status"], "failed")
         with self.assertRaises(AssertionError):
             self.slow("accept", "greet")
+
+
+class Gates(EndToEnd):
+    def set_gate(self, gate):
+        p = self.repo / "tasks/greet/TASK.md"
+        p.write_text(p.read_text() + f"Title: fix: greet says hi (#1)\nGate: {gate}\n")
+
+    def test_gate_pr_opens_a_titled_pr_and_never_merges(self):
+        self.set_gate("pr")
+        self.slow("run", "greet")
+        s = self.wait_for("greet", ("accepted", "failed", "review"))
+        self.assertEqual(s["status"], "accepted", (self.repo / ".slow/greet/worker.log").read_text())
+        self.assertEqual(s["pr"], "https://github.com/x/y/pull/7")
+        log = self.gh_log.read_text()
+        self.assertIn("--title fix: greet says hi (#1)", log)
+        self.assertIn("--base main", log)
+        self.assertNotIn("pr merge", log)
+        self.assertNotIn("after", [k for k, _ in slow.plan(slow.Pack(self.repo).tasks(),
+                                                             slow.Pack(self.repo).read_state(),
+                                                             slow.merged_check(slow.Pack(self.repo)))["start"]])
+
+    def test_gate_auto_merges_only_on_green_ci(self):
+        self.set_gate("auto")
+        self.slow("run", "greet")
+        for _ in range(100):
+            if "pr merge" in (self.gh_log.read_text() if self.gh_log.exists() else ""):
+                break
+            time.sleep(0.1)
+        self.assertIn("pr merge https://github.com/x/y/pull/7 --squash", self.gh_log.read_text())
+
+    def test_gate_auto_does_not_merge_on_red_ci(self):
+        self.set_gate("auto")
+        self.slow("run", "greet", env={**self.env, "FAKE_CHECKS": "1"})
+        for _ in range(100):
+            events = (self.repo / ".slow/events.jsonl").read_text()
+            if "ci-failed" in events:
+                break
+            time.sleep(0.1)
+        self.assertIn("ci-failed", events)
+        self.assertNotIn("pr merge", self.gh_log.read_text())
+
+    def test_failed_sensor_never_opens_a_pr(self):
+        self.set_gate("auto")
+        self.slow("run", "greet", env={**self.env, "FAKE_TEXT": "nope", "SLOW_SENSOR_TRIES": "1"})
+        self.assertEqual(self.wait_for("greet")["status"], "failed")
+        self.assertFalse(self.gh_log.exists())
+
+
+class Sync(Gates):
+    def startable(self):
+        pack = slow.Pack(self.repo)
+        return [k for k, _ in slow.plan(pack.tasks(), pack.read_state(), slow.merged_check(pack))["start"]]
+
+    def test_sync_after_a_squash_merge_waits_for_your_pull_then_unblocks(self):
+        self.set_gate("pr")
+        self.slow("run", "greet")
+        self.wait_for("greet", ("accepted", "failed"))
+        self.assertNotIn("after", self.startable())
+
+        self.assertIn("PR still open", self.slow("sync"))
+        self.assertNotIn("after", self.startable())
+
+        # GitHub squash-merges: a new commit on main with the branch's tree, not the branch itself.
+        tree = sh(["git", "rev-parse", "slow/greet^{tree}"], self.repo).strip()
+        squash = sh(["git", "commit-tree", tree, "-p", "main", "-m", "fix: greet (#7)"], self.repo).strip()
+        env = {**self.env, "FAKE_PR_STATE": "MERGED", "FAKE_OID": squash}
+        out = self.slow("sync", env=env)
+        self.assertIn("greet: merged", out)
+        self.assertIn("Waiting on a pull: after", out)
+        head = sh(["git", "rev-parse", "HEAD"], self.repo).strip()
+        self.assertNotEqual(head, squash, "sync must never move your checkout")
+
+        sh(["git", "merge", "-q", "--ff-only", squash], self.repo)  # your pull
+        self.assertIn("after", self.startable())
+
+    def test_closed_pr_fails_the_task(self):
+        self.set_gate("pr")
+        self.slow("run", "greet")
+        self.wait_for("greet", ("accepted", "failed"))
+        out = self.slow("sync", env={**self.env, "FAKE_PR_STATE": "CLOSED"})
+        self.assertIn("closed without a merge", out)
+        self.assertEqual(self.wait_for("greet", ("failed",))["status"], "failed")
 
 
 if __name__ == "__main__":
