@@ -34,6 +34,15 @@ DENY = [
     "Bash(git push:*)", "Bash(git merge:*)", "Bash(git rebase:*)", "Bash(git reset --hard:*)",
     "Bash(git commit:*)", "Bash(gh pr:*)", "Bash(gh release:*)", "Bash(rm -rf:*)",
 ]
+REVIEW_SCHEMA = {
+    "type": "object",
+    "required": ["findings"],
+    "properties": {"findings": {"type": "array", "items": {
+        "type": "object", "required": ["severity", "file", "problem", "fix"],
+        "properties": {"severity": {"enum": ["must", "should", "nice"]}, "file": {"type": "string"},
+                       "problem": {"type": "string"}, "fix": {"type": "string"}},
+    }}},
+}
 
 
 # ---------- task files ----------
@@ -378,6 +387,10 @@ def cmd_status(pack, args):
             line += f" sensor exit {s['sensor_exit']}"
         if s.get("outside_owns"):
             line += f"  outside Owns: {', '.join(s['outside_owns'])}"
+        if s.get("open_findings"):
+            line += f"  reviewer {s['open_findings']} open"
+        if s.get("stalled"):
+            line += f"  stalled: {s['stalled'][:60]}"
         if s.get("misses"):
             line += f"  returns {s['misses']}"
         if s.get("pr"):
@@ -428,7 +441,7 @@ def start_task(pack, task, args):
         base_branch = git(pack.repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         s.update(status="running", branch=branch, worktree=str(wt), base=base,
                  base_branch=s.get("base_branch") or base_branch,
-                 started=int(time.time()), sensor_tries=0, sensor_exit=None, outside_owns=[])
+                 started=int(time.time()), sensor_tries=0, sensor_exit=None, outside_owns=[], stalled=None)
     pack.event("start", key)
     log = open(pack.task_dir(key) / "worker.log", "a")
     cmd = [sys.executable, str(SELF), "--pack", str(pack.root), "_worker", key]
@@ -451,10 +464,78 @@ def prompt_for(task):
     return "\n".join(lines)
 
 
+def review_prompt(task, base):
+    return "\n".join([
+        f"You review a change another agent made in this directory. Its task file is {task['path']}.",
+        f"Read the task file, then `git diff {base} HEAD`, then the code the change connects to.",
+        "If the ponytail-review skill is available, use it.",
+        "Report only what a senior reviewer would send back: the Outcome not met, wrong logic, an edge case that breaks it,"
+        " unsafe behaviour, slow under real load, a Leave alone line broken, or code the task did not need.",
+        "Check each finding before you report it: run the code, read the callers. No style notes, no praise.",
+        "Severity: must for a bug, unsafe code or the Outcome not met; should for risky code with no test or"
+        " code the task did not need; nice for a rare edge case or a small gain. Only must and should go back to the writer.",
+        "Do not edit files. If nothing qualifies, return an empty list.",
+    ])
+
+
+def fix_prompt(findings):
+    lines = ["A reviewer read your change and sent it back. Fix each finding that is real.",
+             "If you judge one wrong, leave the code and say why under Doubts.",
+             "Where a test under Owns can catch a finding, add one that fails without your fix.",
+             "Stay inside Owns. Then stop: the sensor runs again.",
+             "End with the same three lines as before: Outcome, Sensor, Doubts.", "", "Findings:"]
+    lines += [f"- {f['file']}: {f['problem']} Fix: {f['fix']}" for f in findings]
+    return "\n".join(lines)
+
+
+def claude(prompt, cwd, model, extra=()):
+    """One `claude -p` call. Returns (ok, parsed JSON output, stderr)."""
+    cmd = ["claude", "-p", prompt, "--output-format", "json", *extra]
+    cmd += shlex.split(os.environ.get("SLOW_CLAUDE_ARGS", DEFAULT_ARGS))
+    if model:
+        cmd += ["--model", model]
+    # Unattended runs need a long-lived token (`claude setup-token`), not the interactive login.
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **load_env_file(os.environ.get("SLOW_CLAUDE_ENV"))}
+    print(f"[{time.ctime()}] claude start{' (review)' if '--json-schema' in extra else ''}", flush=True)
+    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
+    print(f"[{time.ctime()}] claude exit {out.returncode}\n{out.stderr[-2000:]}", flush=True)
+    try:
+        data = json.loads(out.stdout)
+        data = data if isinstance(data, dict) else {"result": out.stdout.strip()}
+    except json.JSONDecodeError:
+        data = {"result": out.stdout.strip()}
+    return out.returncode == 0 and not data.get("is_error"), data, out.stderr
+
+
+def commit(wt, task, key):
+    if git(wt, "status", "--porcelain").stdout.strip():
+        git(wt, "add", "-A")
+        git(wt, "commit", "-q", "-m", f"{title_of(task, key)}\n\nslow task {key}.", check=False)
+
+
+def review(task, wt, base, model):
+    """A fresh, read-only reader of the committed change. Returns (findings or None if it did not run, cost)."""
+    if git(wt, "status", "--porcelain").stdout.strip():
+        return None, 0  # the commit failed (a pre-commit hook?): the cleanup below would delete the work
+    ok, data, err = claude(review_prompt(task, base), wt, model,
+                           ["--json-schema", json.dumps(REVIEW_SCHEMA), "--settings", json.dumps({"permissions": {"deny": DENY}}),
+                            "--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit"])
+    # Read-only by prompt and tool list; the shell could still write, so drop anything it left.
+    git(wt, "checkout", "-q", "--", ".", check=False)
+    git(wt, "clean", "-qfd", check=False)
+    findings = (data.get("structured_output") or {}).get("findings") if ok else None
+    return findings, data.get("total_cost_usd") or 0
+
+
+def blocking(findings):
+    return [f for f in findings or [] if f.get("severity") != "nice"]
+
+
 def cmd_worker(pack, args):
     key = args.key
     task = pack.tasks()[key]
-    wt = Path(pack.read_state()[key]["worktree"])
+    s = pack.read_state()[key]
+    wt, base = Path(s["worktree"]), s["base"]
     d = pack.task_dir(key)
     hook = f"{shlex.quote(sys.executable)} {shlex.quote(str(SELF))} --pack {shlex.quote(str(pack.root))} _hook"
     settings = {
@@ -466,46 +547,73 @@ def cmd_worker(pack, args):
         },
     }
     (d / "settings.json").write_text(json.dumps(settings, indent=2))
-    cmd = ["claude", "-p", prompt_for(task), "--settings", str(d / "settings.json"),
-           "--output-format", "json", "--add-dir", str(task["path"].parent)]
-    cmd += shlex.split(os.environ.get("SLOW_CLAUDE_ARGS", DEFAULT_ARGS))
-    if args.model:
-        cmd += ["--model", args.model]
-    # Unattended runs need a long-lived token (`claude setup-token`), not the interactive login.
-    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **load_env_file(os.environ.get("SLOW_CLAUDE_ENV"))}
-    print(f"[{time.ctime()}] claude start", flush=True)
-    out = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, env=env)
-    print(f"[{time.ctime()}] claude exit {out.returncode}\n{out.stderr[-2000:]}", flush=True)
-    summary, cost = out.stdout.strip(), None
-    try:
-        data = json.loads(out.stdout)
-        summary, cost = data.get("result", ""), data.get("total_cost_usd")
-    except (json.JSONDecodeError, AttributeError):
-        pass
-    (d / "summary.md").write_text(summary or "(no summary)")
+    writer = ["--settings", str(d / "settings.json"), "--add-dir", str(task["path"].parent)]
+    head = git(wt, "rev-parse", "HEAD").stdout.strip()
+    ok, data, err = claude(prompt_for(task), wt, args.model, writer)
+    cost = data.get("total_cost_usd") or 0
 
-    base = pack.read_state()[key]["base"]
-    stray = outside_owns(task, changed_files(wt, base))
-    if git(wt, "status", "--porcelain").stdout.strip():
-        git(wt, "add", "-A")
-        git(wt, "commit", "-q", "-m", f"{title_of(task, key)}\n\nslow task {key}.", check=False)
-    # The final sensor run is the one that counts, whatever the agent said.
-    code, sensor = run_sensor(task, wt, args.timeout)
+    if not ok and not git(wt, "status", "--porcelain").stdout.strip() and \
+            git(wt, "rev-parse", "HEAD").stdout.strip() == head:
+        # Usage limit, expired login, API down: nothing the writer did, so no miss and no failed sensor.
+        reason = (str(data.get("result") or "") or err).strip()[-300:] or "claude exited without output."
+        with pack.state() as state:
+            state[key].update(status="draft", stalled=reason, finished=int(time.time()))
+        pack.event("stalled", key, reason)
+        notify(f"slow: {key} stalled before any change. Not counted as a miss.\n\n{reason}\n\n`slow run {key}` retries.")
+        return
+    (d / "summary.md").write_text(str(data.get("result") or "") or "(no summary)")
+
+    # Writer, sensor, reviewer. One fix round, then whatever the reviewer still finds waits at the gate.
+    reviewing = os.environ.get("SLOW_REVIEW", "on") != "off"
+    findings, fixed = [], False
+    (d / "review.md").unlink(missing_ok=True)
+    while True:
+        commit(wt, task, key)
+        # The final sensor run is the one that counts, whatever the agent said.
+        code, sensor = run_sensor(task, wt, args.timeout)
+        if code != 0 or not ok or not reviewing:
+            break
+        findings, spent = review(task, wt, base, os.environ.get("SLOW_REVIEW_MODEL") or args.model)
+        cost += spent
+        if not blocking(findings) or fixed:
+            break
+        fixed = True
+        pack.event("review-fix", key, f"{len(blocking(findings))} finding(s)")
+        with pack.state() as state:
+            state[key]["sensor_tries"] = 0
+        ok, data, err = claude(fix_prompt(blocking(findings)), wt, args.model,
+                               writer + (["--resume", data["session_id"]] if data.get("session_id") else []))
+        cost += data.get("total_cost_usd") or 0
+        if data.get("result"):
+            (d / "summary.md").write_text(str(data["result"]))
+    if reviewing and ok and code == 0:
+        (d / "review.md").write_text(
+            "Review did not run. Read the diff yourself.\n" if findings is None else
+            "\n".join(f"- [{f.get('severity', 'must')}] {f['file']}: {f['problem']} Fix: {f['fix']}" for f in findings)
+            or "No open findings.\n")
     (d / "sensor.txt").write_text(sensor)
-    ok = code == 0 and not stray and out.returncode == 0
+    stray = outside_owns(task, changed_files(wt, base))
+    open_findings = None if findings is None else len(blocking(findings))
+    ok = code == 0 and not stray and ok
     with pack.state() as state:
-        state[key].update(status="review" if ok else "failed", sensor_exit=code,
-                          outside_owns=stray, finished=int(time.time()), cost_usd=cost)
+        state[key].update(status="review" if ok else "failed", sensor_exit=code, outside_owns=stray,
+                          finished=int(time.time()), cost_usd=cost, open_findings=open_findings, stalled=None)
     pack.event("review" if ok else "failed", key, f"sensor {code}")
     verdict = "ready for the gate" if ok else "FAILED"
     gate = gate_of(task)
     after = ""
-    if ok and gate in ("pr", "auto"):
+    clean_review = not reviewing or open_findings == 0
+    if ok and gate in ("pr", "auto") and clean_review:
         after = pass_gate(pack, task, gate)
         verdict = after.splitlines()[0]
+    elif ok and gate in ("pr", "auto"):
+        verdict += f" (Gate {gate} held: the reviewer " + \
+            ("did not run)" if open_findings is None else f"left {open_findings} finding(s))")
     msg = f"slow: {key} {verdict}\n\n{task['Outcome']}\n\n{sensor[-1500:]}"
     if stray:
         msg += "\n\nOutside Owns: " + ", ".join(stray)
+    if (d / "review.md").exists():
+        msg += "\n\nReviewer:\n" + (d / "review.md").read_text()[:1200]
     msg += "\n\n" + ("\n".join(after.splitlines()[1:]) if after else f"slow show {key}")
     notify(msg)
 
@@ -619,6 +727,8 @@ def cmd_show(pack, args):
     print("== Sensor (final run, by the runner)\n" + (d / "sensor.txt").read_text() if (d / "sensor.txt").exists() else "== Sensor\n(not run yet)")
     if s.get("outside_owns"):
         print("\n== Outside Owns\n" + "\n".join(s["outside_owns"]))
+    if (d / "review.md").exists():
+        print("\n== Reviewer (open findings)\n" + (d / "review.md").read_text().rstrip())
     print("\n== Agent summary\n" + ((d / "summary.md").read_text() if (d / "summary.md").exists() else "(none yet)"))
     print("\n== Diff")
     diff = git(pack.repo, "diff", "--stat", s["base"], s["branch"]).stdout
@@ -762,6 +872,9 @@ def cmd_stats(pack, args):
     cost = sum(v.get("cost_usd") or 0 for v in pack.read_state().values())
     print(f"Last {args.days} day(s): {count('start')} started, {count('accept')} accepted, "
           f"{count('return')} returned, {twice} returned twice, {count('failed')} failed sensor.")
+    if count("review-fix") or count("stalled"):
+        print(f"Loop: {count('review-fix')} sent back by the reviewer before you saw them, "
+              f"{count('stalled')} stalled on claude itself (not misses).")
     if count("merged") or count("ci-failed"):
         print(f"Gate auto: {count('merged')} merged on green CI, {count('ci-failed')} stopped by CI.")
     print(f"Spend recorded for tasks in state: ${cost:.2f}")
