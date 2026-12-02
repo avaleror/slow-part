@@ -127,7 +127,7 @@ class EndToEnd(unittest.TestCase):
             # The reviewer: FAKE_FINDINGS once (or always with FAKE_FINDINGS_ALWAYS), then a clean list.
             "  f='[]'; if [ -n \"$FAKE_FINDINGS\" ] && { [ -n \"$FAKE_FINDINGS_ALWAYS\" ] || ! grep -q fixed src/greet.txt; };"
             " then f=\"$FAKE_FINDINGS\"; fi\n"
-            "  echo \"{\\\"structured_output\\\": {\\\"findings\\\": $f}, \\\"total_cost_usd\\\": 0.01}\"; exit 0;;\n"
+            "  echo \"{\\\"structured_output\\\": {\\\"findings\\\": $f, \\\"sensor_gap\\\": \\\"$FAKE_GAP\\\"}, \\\"total_cost_usd\\\": 0.01}\"; exit 0;;\n"
             "esac\n"
             "[ -n \"$FAKE_FAIL\" ] && { echo '{\"is_error\": true, \"result\": \"usage limit reached\"}'; exit 1; }\n"
             "case \"$*\" in *--resume*) echo fixed >> src/greet.txt;; *) mkdir -p src && echo \"${FAKE_TEXT:-hi}\" > src/greet.txt;; esac\n"
@@ -211,6 +211,13 @@ class Loop(EndToEnd):
         self.assertIn("No fix line. Fix: Add one.", calls[2])
         self.assertIn("fixed", sh(["git", "show", "slow/greet:src/greet.txt"], self.repo))
         self.assertIn("1 sent back by the reviewer", self.slow("stats"))
+        self.assertIn("Sent back to the writer once", (self.repo / ".slow/greet/review.md").read_text())
+
+    def test_sensor_gap_reaches_the_person(self):
+        self.slow("run", "greet", env={**self.env, "FAKE_FINDINGS": self.FINDING, "FAKE_GAP": "grep -q fixed src/greet.txt"})
+        self.wait_for("greet")
+        self.assertIn("Sensor gap", self.slow("show", "greet"))
+        self.assertIn("grep -q fixed src/greet.txt", (self.repo / ".slow/greet/review.md").read_text())
 
     def test_open_findings_hold_gate_auto(self):
         p = self.repo / "tasks/greet/TASK.md"
@@ -244,9 +251,34 @@ class Loop(EndToEnd):
         self.assertIn("usage limit", s["stalled"])
         self.assertNotIn("misses", s)
         self.assertIn("greet", self.slow("plan").split("In flight")[0])
+        self.slow("run", "greet", env={**self.env, "FAKE_FAIL": "1"})
+        self.assertEqual(self.wait_for("greet", ("draft", "review", "failed"))["stalls"], 2)
         self.slow("run", "greet")
-        self.assertEqual(self.wait_for("greet")["status"], "review")
-        self.assertIsNone(slow.Pack(self.repo).read_state()["greet"]["stalled"])
+        s = self.wait_for("greet")
+        self.assertEqual((s["status"], s["stalled"], s["stalls"]), ("review", None, 0))
+
+    def test_watch_retries_a_stall_and_stops_when_idle(self):
+        env = {**self.env, "SLOW_WATCH_INTERVAL": "1", "SLOW_MAX": "1"}
+        self.slow("run", "greet", env={**env, "FAKE_FAIL": "1"})
+        self.wait_for("greet", ("draft",))
+        out = self.slow("run", "--watch", env=env)  # retries greet, then waits on it, then stops
+        self.assertIn("Watch stops", out)
+        self.assertEqual(slow.Pack(self.repo).read_state()["greet"]["status"], "review")
+
+    def test_watch_does_not_wait_on_a_dead_worker(self):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        pack = slow.Pack(self.repo)
+        with pack.state() as state:
+            state["greet"] = {"status": "running", "pid": gone.pid}
+        out = self.slow("run", "--watch", env={**self.env, "SLOW_WATCH_INTERVAL": "1"})
+        self.assertIn("the worker for greet is gone", out)
+        self.assertIn("Watch stops", out)
+
+    def test_watch_gives_up_on_a_stall_that_never_clears(self):
+        env = {**self.env, "SLOW_WATCH_INTERVAL": "1", "SLOW_STALL_MAX": "2", "FAKE_FAIL": "1"}
+        self.assertIn("Watch stops", self.slow("run", "--watch", env=env))
+        self.assertEqual(slow.Pack(self.repo).read_state()["greet"]["stalls"], 2)
 
 
 class Gates(EndToEnd):

@@ -34,10 +34,11 @@ DENY = [
     "Bash(git push:*)", "Bash(git merge:*)", "Bash(git rebase:*)", "Bash(git reset --hard:*)",
     "Bash(git commit:*)", "Bash(gh pr:*)", "Bash(gh release:*)", "Bash(rm -rf:*)",
 ]
+STALL_MAX = int(os.environ.get("SLOW_STALL_MAX", "24"))  # stalls in a row before --watch gives up
 REVIEW_SCHEMA = {
     "type": "object",
-    "required": ["findings"],
-    "properties": {"findings": {"type": "array", "items": {
+    "required": ["findings", "sensor_gap"],
+    "properties": {"sensor_gap": {"type": "string"}, "findings": {"type": "array", "items": {
         "type": "object", "required": ["severity", "file", "problem", "fix"],
         "properties": {"severity": {"enum": ["must", "should", "nice"]}, "file": {"type": "string"},
                        "problem": {"type": "string"}, "fix": {"type": "string"}},
@@ -410,15 +411,47 @@ def cmd_run(pack, args):
         todo = wanted
     else:
         room = max(0, args.max - sum(1 for k in tasks if status_of(state, k) == "running"))
-        todo = [k for k, _ in result["start"]][:room]
-    if not todo:
+        todo = [k for k, _ in result["start"]
+                if not getattr(args, "tick", False) or state.get(k, {}).get("stalls", 0) < STALL_MAX][:room]
+    if not todo and not getattr(args, "watch", False) and not getattr(args, "tick", False):
         print("Nothing to start. Run `slow plan` to see why.")
-        return
     for key in todo:
         if args.dry_run:
             print(f"would start {key} in {pack.worktree(key)}")
             continue
         start_task(pack, tasks[key], args)
+    if getattr(args, "watch", False) and not args.dry_run:
+        watch(pack, args)
+
+
+def watch(pack, args):
+    """Keep the pack moving while you are away: start what can start, retry stalls, stop when idle."""
+    interval = int(os.environ.get("SLOW_WATCH_INTERVAL", "900"))
+    while True:
+        state = pack.read_state()
+        dead = [k for k, s in state.items() if s.get("status") == "running" and not alive(s.get("pid"))]
+        if dead:
+            print(f"slow: the worker for {', '.join(dead)} is gone. Read its worker.log, then `slow reset`.")
+        busy = [k for k, s in state.items() if (s.get("status") == "running" and k not in dead)
+                or (s.get("status") == "draft" and s.get("stalled") and s.get("stalls", 0) < STALL_MAX)]
+        if not busy:
+            print("slow: nothing running or stalled. Watch stops.")
+            return
+        print(f"[{time.ctime()}] waiting on {', '.join(busy)}", flush=True)
+        time.sleep(interval)
+        cmd_run(pack, argparse.Namespace(**{**vars(args), "watch": False, "tick": True}))
+
+
+def alive(pid):
+    if not pid:
+        return True  # started before slow recorded pids
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
 
 
 def start_task(pack, task, args):
@@ -447,7 +480,9 @@ def start_task(pack, task, args):
     cmd = [sys.executable, str(SELF), "--pack", str(pack.root), "_worker", key]
     if args.model:
         cmd += ["--model", args.model]
-    subprocess.Popen(cmd, cwd=wt, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    proc = subprocess.Popen(cmd, cwd=wt, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    with pack.state() as state:
+        state[key]["pid"] = proc.pid
     print(f"started {key}  branch {branch}  worktree {wt}")
 
 
@@ -475,6 +510,8 @@ def review_prompt(task, base):
         "Severity: must for a bug, unsafe code or the Outcome not met; should for risky code with no test or"
         " code the task did not need; nice for a rare edge case or a small gain. Only must and should go back to the writer.",
         "Do not edit files. If nothing qualifies, return an empty list.",
+        "sensor_gap: when you report a must finding, one shell command, exit 0 only when it is fixed, that the"
+        " Sensor line could add so this class of miss is caught next time. Otherwise an empty string.",
     ])
 
 
@@ -516,15 +553,19 @@ def commit(wt, task, key):
 def review(task, wt, base, model):
     """A fresh, read-only reader of the committed change. Returns (findings or None if it did not run, cost)."""
     if git(wt, "status", "--porcelain").stdout.strip():
-        return None, 0  # the commit failed (a pre-commit hook?): the cleanup below would delete the work
+        return None, "", 0  # the commit failed (a pre-commit hook?): the cleanup below would delete the work
     ok, data, err = claude(review_prompt(task, base), wt, model,
                            ["--json-schema", json.dumps(REVIEW_SCHEMA), "--settings", json.dumps({"permissions": {"deny": DENY}}),
                             "--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit"])
     # Read-only by prompt and tool list; the shell could still write, so drop anything it left.
     git(wt, "checkout", "-q", "--", ".", check=False)
     git(wt, "clean", "-qfd", check=False)
-    findings = (data.get("structured_output") or {}).get("findings") if ok else None
-    return findings, data.get("total_cost_usd") or 0
+    out = (data.get("structured_output") or {}) if ok else {}
+    return out.get("findings"), out.get("sensor_gap", "").strip(), data.get("total_cost_usd") or 0
+
+
+def listing(findings):
+    return "\n".join(f"- [{f.get('severity', 'must')}] {f['file']}: {f['problem']} Fix: {f['fix']}" for f in findings)
 
 
 def blocking(findings):
@@ -557,15 +598,18 @@ def cmd_worker(pack, args):
         # Usage limit, expired login, API down: nothing the writer did, so no miss and no failed sensor.
         reason = (str(data.get("result") or "") or err).strip()[-300:] or "claude exited without output."
         with pack.state() as state:
-            state[key].update(status="draft", stalled=reason, finished=int(time.time()))
+            stalls = state[key].get("stalls", 0) + 1
+            state[key].update(status="draft", stalled=reason, stalls=stalls, finished=int(time.time()))
         pack.event("stalled", key, reason)
-        notify(f"slow: {key} stalled before any change. Not counted as a miss.\n\n{reason}\n\n`slow run {key}` retries.")
+        if stalls == 1:  # one message per streak: `--watch` retries a usage limit every few minutes
+            notify(f"slow: {key} stalled before any change. Not counted as a miss.\n\n{reason}\n\n"
+                   f"`slow run {key}` retries, or `slow run --watch` keeps retrying.")
         return
     (d / "summary.md").write_text(str(data.get("result") or "") or "(no summary)")
 
     # Writer, sensor, reviewer. One fix round, then whatever the reviewer still finds waits at the gate.
     reviewing = os.environ.get("SLOW_REVIEW", "on") != "off"
-    findings, fixed = [], False
+    findings, fixed, gap, sent_back = [], False, "", []
     (d / "review.md").unlink(missing_ok=True)
     while True:
         commit(wt, task, key)
@@ -573,11 +617,11 @@ def cmd_worker(pack, args):
         code, sensor = run_sensor(task, wt, args.timeout)
         if code != 0 or not ok or not reviewing:
             break
-        findings, spent = review(task, wt, base, os.environ.get("SLOW_REVIEW_MODEL") or args.model)
-        cost += spent
+        findings, new_gap, spent = review(task, wt, base, os.environ.get("SLOW_REVIEW_MODEL") or args.model)
+        gap, cost = gap or new_gap, cost + spent  # keep the first: after the fix the reviewer may see no gap
         if not blocking(findings) or fixed:
             break
-        fixed = True
+        fixed, sent_back = True, blocking(findings)
         pack.event("review-fix", key, f"{len(blocking(findings))} finding(s)")
         with pack.state() as state:
             state[key]["sensor_tries"] = 0
@@ -589,15 +633,19 @@ def cmd_worker(pack, args):
     if reviewing and ok and code == 0:
         (d / "review.md").write_text(
             "Review did not run. Read the diff yourself.\n" if findings is None else
-            "\n".join(f"- [{f.get('severity', 'must')}] {f['file']}: {f['problem']} Fix: {f['fix']}" for f in findings)
-            or "No open findings.\n")
+            listing(findings) or "No open findings.\n")
+    notes = ("\n\nSent back to the writer once (check the fix):\n" + listing(sent_back) if sent_back else "") + \
+        (f"\n\nSensor gap (the reviewer's proposal, yours to add to TASK.md):\n{gap}\n" if gap else "")
+    if notes:
+        with open(d / "review.md", "a") as f:
+            f.write(notes)
     (d / "sensor.txt").write_text(sensor)
     stray = outside_owns(task, changed_files(wt, base))
     open_findings = None if findings is None else len(blocking(findings))
     ok = code == 0 and not stray and ok
     with pack.state() as state:
         state[key].update(status="review" if ok else "failed", sensor_exit=code, outside_owns=stray,
-                          finished=int(time.time()), cost_usd=cost, open_findings=open_findings, stalled=None)
+                          finished=int(time.time()), cost_usd=cost, open_findings=open_findings, stalled=None, stalls=0)
     pack.event("review" if ok else "failed", key, f"sensor {code}")
     verdict = "ready for the gate" if ok else "FAILED"
     gate = gate_of(task)
@@ -893,6 +941,8 @@ def main(argv=None):
     p.add_argument("--max", type=int, default=int(os.environ.get("SLOW_MAX", "2")), help="writers at once (default 2)")
     p.add_argument("--model")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--watch", action="store_true",
+                   help="stay: start what can start and retry stalls every SLOW_WATCH_INTERVAL s until idle")
     p = sub.add_parser("show", help="the three looks: outcome, sensor, diff")
     p.add_argument("task")
     p.add_argument("--full", action="store_true", help="print the whole diff")
@@ -922,6 +972,8 @@ def main(argv=None):
     for name in ("_worker", "_hook"):
         sub.choices[name].add_argument("--timeout", type=int, default=int(os.environ.get("SLOW_SENSOR_TIMEOUT", "900")))
     args = ap.parse_args(argv)
+    if getattr(args, "watch", False) and args.task:
+        ap.error("--watch runs the whole pack. Leave out the task names.")
     pack = Pack(args.pack)
     handlers = {"plan": cmd_plan, "status": cmd_status, "run": cmd_run, "show": cmd_show,
                 "accept": cmd_accept, "return": cmd_return, "reset": cmd_reset, "sync": cmd_sync, "stats": cmd_stats,

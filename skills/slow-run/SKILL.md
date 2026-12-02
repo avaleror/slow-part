@@ -48,7 +48,7 @@ slow run            # or: slow run <task> ; --max N ; --model sonnet
 
 Unattended runs need `SLOW_CLAUDE_ENV` pointing at a file with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`). Tell the person if it is missing.
 
-A stalled task (claude failed before any change) is back in draft with the reason in `slow status`. If the reason is a usage limit or login, tell the person. `slow run` retries it. Never `slow return` a stall, because that would count a miss the writer did not make.
+A stalled task (claude failed before any change) is back in draft with the reason in `slow status`. If the reason is a usage limit or login, tell the person. `slow run` retries it, and `slow run --watch` keeps retrying while the person is away. Never `slow return` a stall, because that would count a miss the writer did not make.
 
 Do not watch the writers. Each one notifies the person when it reaches the gate.
 
@@ -59,7 +59,7 @@ When asked what is waiting, run `slow status`, then `slow show <task>` for each 
 1. Outcome line, and whether the diff shows it.
 2. Sensor: the command and pass or fail.
 3. Anything under Outside Owns.
-4. Reviewer: open findings from `== Reviewer`, or "did not run". Check each one yourself before you repeat it.
+4. Reviewer: open findings from `== Reviewer`, or "did not run". Check each one yourself before you repeat it. If it proposes a sensor gap, offer the person that line for TASK.md.
 5. Your one-line recommendation: accept, or return with this miss.
 
 Keep it to what the person needs to decide. Skip the tool log.
