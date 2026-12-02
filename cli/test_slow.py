@@ -195,7 +195,7 @@ class Loop(EndToEnd):
         p = self.repo / "tasks/greet/TASK.md"
         p.write_text(p.read_text() + "Gate: pr\n")
         self.slow("run", "greet", env={**self.env, "FAKE_FINDINGS": self.NICE, "FAKE_FINDINGS_ALWAYS": "1"})
-        s = self.wait_for("greet", ("review", "failed", "accepted"))
+        s = self.wait_for("greet", ("accepted", "failed"))
         self.assertEqual((s["status"], s["open_findings"]), ("accepted", 0))
         self.assertNotIn("--resume", self.claude_log.read_text())
         self.assertIn("[nice] src/greet.txt: Rare case.", (self.repo / ".slow/greet/review.md").read_text())
@@ -289,7 +289,7 @@ class Gates(EndToEnd):
     def test_gate_pr_opens_a_titled_pr_and_never_merges(self):
         self.set_gate("pr")
         self.slow("run", "greet")
-        s = self.wait_for("greet", ("accepted", "failed", "review"))
+        s = self.wait_for("greet", ("accepted", "failed"))
         self.assertEqual(s["status"], "accepted", (self.repo / ".slow/greet/worker.log").read_text())
         self.assertEqual(s["pr"], "https://github.com/x/y/pull/7")
         log = self.gh_log.read_text()
