@@ -1,0 +1,14 @@
+{
+  "schema": "agent-readiness/policy@1",
+  "owner": "Andrés Valero",
+  "commands": [
+    {
+      "component": "cli",
+      "kind": "test",
+      "cwd": "cli",
+      "cmd": "python3 -m unittest discover -s . -v",
+      "reason": "The repo runs the CLI tests with python3 -m unittest from cli/.",
+      "by": "Andrés Valero"
+    }
+  ]
+}

@@ -15,6 +15,8 @@ jobs:
         with:
           node-version: "22"
       - name: slow CLI
-        run: python3 -m unittest discover -s cli -v
+        working-directory: cli
+        run: python3 -m unittest discover -s . -v
       - name: board rules
-        run: node board/rules.test.js
+        working-directory: board
+        run: npm test

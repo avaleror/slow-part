@@ -36,6 +36,7 @@ Rules that decide whether the pack is any good:
 - Two tasks that own the same path need Depends on between them, or `slow plan` blocks both.
 - Keep tasks small: one branch a person can review in a few minutes.
 - Do not put the current task in AGENTS.md or CLAUDE.md. Tasks live only under `tasks/`.
+- In a repo whose test command you have not seen pass, read `../readiness/SKILL.md` before you write tasks. Use the command the report names as the sensor.
 
 Then run `slow plan` and fix anything listed under Blocked before you hand over.
 

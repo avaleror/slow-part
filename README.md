@@ -19,4 +19,6 @@ slow accept api-fix --merge
 
 For agents: [AGENTS.md](AGENTS.md) for this repo, and [skills/slow-run/SKILL.md](skills/slow-run/SKILL.md), a Claude Code skill that writes TASK.md files and drives `slow`.
 
+[skills/readiness/SKILL.md](skills/readiness/SKILL.md) turns an [agent-readiness](https://github.com/cursor/cookbook/tree/main/software-factory/agent-readiness) report into that pack. [skills/readiness/install.sh](skills/readiness/install.sh) copies the pinned audit into a repo.
+
 Andrés Valero, November 2026. https://andresvalero.tech
