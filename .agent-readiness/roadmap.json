@@ -1,0 +1,114 @@
+{
+  "schema": "agent-readiness/roadmap@1",
+  "owner": "Andrés Valero",
+  "targets": null,
+  "items": [
+    {
+      "id": "owner",
+      "order": 1,
+      "status": "done",
+      "unlocks": "a named owner for approvals, targets and the weekly recheck",
+      "impact": 0,
+      "dependsOn": [],
+      "expected": {
+        "outcome": "Approvals and targets have a named owner.",
+        "watch": {
+          "metric": "merged",
+          "scope": "repo",
+          "baseline": "not measured (outcomes need the external-systems tier)",
+          "n": null,
+          "window": null
+        }
+      },
+      "createdAt": "2026-12-09",
+      "createdBy": "aud-2026-12-09-da8cb8f-52c5",
+      "closedAt": "2026-12-09",
+      "closedBy": "aud-2026-12-09-da8cb8f-52c5",
+      "observed": null,
+      "kind": "decision",
+      "template": "owner",
+      "title": "Name an owner for agent readiness",
+      "fixes": [],
+      "effort": "small",
+      "size": "Small: one decision",
+      "ownerRole": "Engineering lead",
+      "decision": "Who owns agent readiness for this repo",
+      "why": "Someone has to approve setup changes, set outcome targets and watch the weekly recheck. Level 3 needs a recorded owner.",
+      "doneWhen": "An owner is recorded with `readiness roadmap owner`.",
+      "steps": [
+        {
+          "title": "Pick an owner",
+          "detail": "A person or team who approves setup changes and sets outcome targets."
+        },
+        {
+          "title": "Record it",
+          "detail": "`readiness roadmap owner \"<team or role>\"` stores it in `.agent-readiness/roadmap.json`."
+        }
+      ],
+      "evidence": [],
+      "risk": {
+        "level": "low",
+        "rationale": "Naming an owner establishes accountability for setup approvals, targets, and recurring rechecks."
+      }
+    },
+    {
+      "id": "safety.blast_radius:repo",
+      "order": 2,
+      "status": "later",
+      "unlocks": "Level 3 once Level 2 is reached",
+      "impact": 0,
+      "dependsOn": [],
+      "expected": {
+        "outcome": "Branch protection, CODEOWNERS, and minimal CI permissions bound the blast radius of delegated agent PRs.",
+        "watch": {
+          "metric": "reverted",
+          "scope": "repo",
+          "baseline": "not measured (outcomes need the external-systems tier)",
+          "n": null,
+          "window": null
+        }
+      },
+      "createdAt": "2026-12-09",
+      "createdBy": "aud-2026-12-09-da8cb8f-52c5",
+      "closedAt": null,
+      "closedBy": null,
+      "observed": null,
+      "kind": "fix",
+      "template": "safety.blast_radius",
+      "title": "Enforce branch protection, CODEOWNERS, and minimal CI permissions",
+      "fixes": [
+        {
+          "condition": "safety.blast_radius",
+          "component": "*"
+        }
+      ],
+      "effort": "small",
+      "size": "Small: repository governance and workflow permissions",
+      "ownerRole": "Security owner",
+      "decision": null,
+      "why": "Level 3 requires programmatic blast-radius controls: protected default branch, CODEOWNERS over sensitive paths, and minimal CI job permissions with OIDC.",
+      "doneWhen": "A new audit confirms branch protection, sensitive-path CODEOWNERS coverage, and minimal CI permissions/OIDC.",
+      "steps": [
+        {
+          "title": "Protect the default branch",
+          "detail": "Require pull requests and status checks before merge and disable force pushes."
+        },
+        {
+          "title": "Cover sensitive paths in CODEOWNERS",
+          "detail": "Add owners for `.cursor/`, `.agent-readiness/`, auth, migrations, and infrastructure paths."
+        },
+        {
+          "title": "Scope CI permissions",
+          "detail": "Declare explicit minimal `permissions:` blocks in workflows and prefer OIDC over long-lived static deploy secrets."
+        }
+      ],
+      "evidence": [],
+      "risk": {
+        "level": "high",
+        "rationale": "Missing branch protection, CODEOWNERS coverage, or minimal CI permissions expands the blast radius of delegated agent PRs."
+      }
+    }
+  ],
+  "updatedBy": "aud-2026-12-09-da8cb8f-52c5",
+  "updatedAt": "2026-12-09T15:51:41.293Z"
+}
