@@ -32,6 +32,10 @@ slow run                            # the tasks that waited on api-fix start now
 
 You can also write `tasks/<name>/TASK.md` by hand. The board is only one way to make the file.
 
+## A repo an agent can work in
+
+The pack is only as good as the commands and the sensor. Cursor's agent-readiness audit runs the repo's install, build and tests and writes what failed. `skills/readiness/install.sh` copies that audit into a repo, pinned to the commit in `skills/readiness/PIN`. `skills/readiness/SKILL.md` tells the agent to turn the report into at most three TASK.md files. The scripts score the repo. The agent does not. You still accept each task.
+
 ## Two optional lines in TASK.md
 
 ```text

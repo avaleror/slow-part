@@ -2,3 +2,4 @@
 CLAUDE.md
 .slow/
 __pycache__/
+.agent-readiness/work/
