@@ -5,8 +5,8 @@ A guide (index.html, GUIDE.md), a board that writes task packs (board/), and `sl
 # Commands
 
 - CLI tests: `python3 -m unittest discover -s cli`
-- Board tests: `PATH="$HOME/.local/share/mise/installs/node/22/bin:$PATH" node board/rules.test.js` (Node 20 or newer. `node` is not on PATH on this NUC.)
-- Readiness, static only: `PATH="$HOME/.local/share/mise/installs/node/22/bin:$PATH" .agents/skills/agent-readiness/scripts/readiness check --layer 0`
+- Board tests: `PATH="$HOME/.local/share/mise/installs/node/22/bin:$PATH" node board/rules.test.js` (Node 22.14 or newer. `node` is missing from PATH on this NUC.)
+- Readiness, static only, awards no level: `PATH="$HOME/.local/share/mise/installs/node/22/bin:$PATH" .agents/skills/agent-readiness/scripts/readiness check --layer 0`
 - Lint any prose you change: `python3 ~/.claude/skills/anti-ai-writing/scripts/slop-lint.py <file>`
 
 # Landmine
@@ -28,12 +28,22 @@ To use `slow` on another repo, read `skills/slow-run/SKILL.md`.
 
 # Readiness
 
-The audit scripts are `.agents/skills/agent-readiness/`. Do not edit them. To turn a report into tasks, read `skills/readiness/SKILL.md`.
+The audit scripts are `.agents/skills/agent-readiness/`. Do not edit them. The procedure for any repo is `skills/readiness/SKILL.md`. This section is the slow-part wiring.
 
-`npm test` in `board/` runs `node rules.test.js`. That is the board command the audit runs.
+The seal in `.agent-readiness/latest/report.md` is Level 1 on `da8cb8f` (audit `aud-2026-12-09-da8cb8f-52c5`, 9 Dec 2026). The report's next move is Level 2 planted faults. Leave that alone unless the person asks.
 
-`cli/requirements.txt` is empty. `slow` stays the standard library. The workflow runs the CLI tests in `cli/`, so the audit runs them for that folder. A check that says cli has no lockfile is expected. There is nothing to pin. Do not add a package, a pyproject, or a lockfile to clear it.
+The seal ran `npm ci --prefix board` from `.cursor/environment.json`, `npm test` in `board/` (`node rules.test.js`), and `python3 -m unittest discover -s . -v` in `cli/` from `.agent-readiness/policy.json`.
 
-`.cursor/environment.json` makes the audit run the CLI in the Node image, with the board. That image has git. The Python image does not, and the audit runs install as the user, so it cannot apt-get git. `.agent-readiness/policy.json` runs the CLI tests with `python3 -m unittest discover -s . -v` in `cli/`. Do not point the CLI at the Python image.
+`cli/requirements.txt` is a comment. `slow` stays the standard library. A check that says cli has no lockfile is expected. There is nothing to pin. Do not add a package, a pyproject, or a lockfile to clear it.
 
-`readiness check` stops that suite at 45 seconds. On this NUC it takes about one minute, so the fast check times out. A sealed audit allows 10 minutes. Do not cut the tests to beat the fast check.
+`.cursor/environment.json` keeps the CLI on the Node image with the board. That image has git. The Python image has no git, so stay on the Node image.
+
+The report's doctor line shows Python 3.11.2 on that image. CI and `cli/.python-version` say 3.12. The tests passed on 3.11.2, so do not switch images to chase the patch version.
+
+Do not put `apt-get` on the install command. The reason is in `skills/readiness/SKILL.md`.
+
+Four host runs of the CLI suite on this NUC, 9 Dec 2026, took 57.642 to 61.733 seconds. That is past the fast-check cap in `skills/readiness/SKILL.md`, so `readiness check` times out here.
+
+Do not cut the tests. The sealed audit passed the suite, and the report is the record.
+
+If `docker info` fails and `id` lists the group `docker`, the shell started before the group applied. Run the audit with `sg docker -c '<command>'`.

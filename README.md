@@ -17,8 +17,8 @@ slow accept api-fix --merge
 
 [GUIDE.md](GUIDE.md) is the same text as the page.
 
-For agents: [AGENTS.md](AGENTS.md) for this repo, and [skills/slow-run/SKILL.md](skills/slow-run/SKILL.md), a Claude Code skill that writes TASK.md files and drives `slow`.
+For agents: [AGENTS.md](AGENTS.md) for this repo, and [skills/slow-run/SKILL.md](skills/slow-run/SKILL.md), a Claude Code skill that writes TASK.md files and drives `slow`. [skills/readiness/SKILL.md](skills/readiness/SKILL.md) turns an [agent-readiness](https://github.com/cursor/cookbook/tree/main/software-factory/agent-readiness) report into that pack.
 
-[skills/readiness/SKILL.md](skills/readiness/SKILL.md) turns an [agent-readiness](https://github.com/cursor/cookbook/tree/main/software-factory/agent-readiness) report into that pack. [skills/readiness/install.sh](skills/readiness/install.sh) copies the pinned audit into a repo.
+The steps for a person, including [skills/readiness/install.sh](skills/readiness/install.sh), are in [A repo an agent can work in](docs/slow-run.md#a-repo-an-agent-can-work-in). This checkout's seal is [.agent-readiness/latest/report.md](.agent-readiness/latest/report.md).
 
 Andrés Valero, November 2026. https://andresvalero.tech

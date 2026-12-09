@@ -1,6 +1,6 @@
 ---
 name: slow-run
-description: Split work into TASK.md files and run them with `slow`, one writer per git worktree, each held by a sensor, with the person at the gate. Use when the user asks to run tasks in parallel, queue work for agents, "draw the tasks", "set up slow", "run the pack", asks what is waiting at the gate, or wants to accept or return a slow task.
+description: Split work into TASK.md files and run them with `slow`, one writer per git worktree, each held by a sensor, with the person at the gate. Use when the user asks to run tasks in parallel, queue work for agents, "draw the tasks", "set up slow", "run the pack", asks what is waiting at the gate, or wants to accept or return a slow task. If this repo's test command has never passed in front of you, read the readiness skill before writing tasks.
 ---
 
 # slow-run
@@ -12,6 +12,8 @@ description: Split work into TASK.md files and run them with `slow`, one writer 
 You prepare work and report on it. The person is the gate. Never run `slow accept`, `--merge`, `--pr` or `--force` unless the person said so for that task in this conversation.
 
 ## 1. Write the tasks
+
+If you have never seen this repo's test command pass, stop and read `../readiness/SKILL.md` (`skills/readiness/SKILL.md` in slow-part). The sensor is the command the report names. Skip this when the person already gave you the sensor.
 
 One folder per task, under `tasks/` at the repo root. The folder name is the task name (lowercase, hyphens).
 
@@ -36,7 +38,6 @@ Rules that decide whether the pack is any good:
 - Two tasks that own the same path need Depends on between them, or `slow plan` blocks both.
 - Keep tasks small: one branch a person can review in a few minutes.
 - Do not put the current task in AGENTS.md or CLAUDE.md. Tasks live only under `tasks/`.
-- In a repo whose test command you have not seen pass, read `../readiness/SKILL.md` before you write tasks. Use the command the report names as the sensor.
 
 Then run `slow plan` and fix anything listed under Blocked before you hand over.
 

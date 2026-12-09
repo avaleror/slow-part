@@ -34,7 +34,64 @@ You can also write `tasks/<name>/TASK.md` by hand. The board is only one way to 
 
 ## A repo an agent can work in
 
-The pack is only as good as the commands and the sensor. Cursor's agent-readiness audit runs the repo's install, build and tests and writes what failed. `skills/readiness/install.sh` copies that audit into a repo, pinned to the commit in `skills/readiness/PIN`. `skills/readiness/SKILL.md` tells the agent to turn the report into at most three TASK.md files. The scripts score the repo. The agent does not. You still accept each task.
+The pack is only as good as the commands and the sensor. Cursor's agent-readiness audit runs the install, the build and the tests from a clean checkout, then writes what failed. The scripts score the repo, and you still accept each task.
+
+The copy you install is the pin in `skills/readiness/PIN`: cookbook commit `850a9f64bbfe7f03034781c04a5c436dfe731fa2`, version 0.3.0. It is a preview, so a later score can move. The agent follows `skills/readiness/SKILL.md`, and the vendored skill the installer copies.
+
+### Install the audit
+
+From a slow-part checkout, into some other git repo:
+
+```bash
+skills/readiness/install.sh /path/to/repo
+```
+
+That fills `.agents/skills/agent-readiness/`. If the folder is already there, the script stops. `--force` replaces it.
+
+Leave the copied files alone. The seal hashes them.
+
+The launcher is `.agents/skills/agent-readiness/scripts/readiness`. It needs Node 22.14 or newer on `PATH`. Run `node --version` before the first check.
+
+### Look, then seal
+
+A fast check reads the working tree. It awards no level, and it writes nothing under `.agent-readiness/`.
+
+```bash
+.agents/skills/agent-readiness/scripts/readiness check --layer 0
+```
+
+It stops a test command at 45 seconds (`Math.min(45, ...)` in the copied `scripts/lib/check.ts`). A timeout there is the cap. A sealed audit allows 600 seconds (`commandTimeoutSec` in the `2026-12-beta` and `2027-01` rubrics).
+
+A sealed audit scores the last commit. Commit the fix first. A dirty tree is noted and left out of the score.
+
+```bash
+docker info
+.agents/skills/agent-readiness/scripts/readiness audit --tier local-exec
+```
+
+This pin needs Docker. Podman is refused (`PODMAN_REFUSED` in the copied `scripts/lib/container.ts`). On a laptop, or a Linux box the audit does not recognize as disposable, `--allow-host` leaves Level 1 unproved.
+
+If it asks whether the machine is disposable, you answer. The vendored skill describes the one case where a disposable machine can prove Level 1.
+
+The report lands at `.agent-readiness/latest/report.md`. Level 1 means a clean checkout installs, builds and passes every test.
+
+Commit `.agent-readiness/latest/` and `.agent-readiness/roadmap.json` when the next audit should compare against this one. `work/`, `history/` and `cli.log` stay untracked.
+
+### Three tasks, then you
+
+The board does not draw these tasks. Ask the agent for at most three TASK.md files, in the order the report lists the gaps.
+
+Then `slow plan`. You say when to `slow run`.
+
+The sensor is a command a writer can run in a normal worktree. A path that exists only inside the audit, such as `.readiness-venv/bin/python`, fails in that worktree.
+
+A component that installs nothing can fail the lockfile check on an empty requirements file. Leave the warning. Adding a package to clear it changes the project.
+
+### What this repo already sealed
+
+slow-part is Level 1 on commit `da8cb8f`, audit `aud-2026-12-09-da8cb8f-52c5`, 9 Dec 2026. The report in this tree is that seal. The board caught 15 of 30 planted faults and the CLI caught 16 of 30, both inconclusive, so Level 2 is still open.
+
+The limits for this repo are in `AGENTS.md`.
 
 ## Two optional lines in TASK.md
 

@@ -4,8 +4,8 @@ description: >
   Turn a Cursor agent-readiness report into a slow pack so a writer fixes
   what blocks agents. Use when the user asks for an agent readiness audit,
   to make a repo ready for agents, to draw tasks from a readiness report,
-  or before writing a slow pack in a repo whose test command you have not
-  seen pass. Audit rules live in the vendored agent-readiness skill.
+  or before writing a slow pack in a repo whose test command has never
+  passed in front of you. Audit rules live in the vendored agent-readiness skill.
 ---
 
 # Readiness into a slow pack
@@ -18,7 +18,7 @@ In the repo you are auditing:
 - The same folder, linked: `.claude/skills/agent-readiness` and `.cursor/skills/agent-readiness`
 - Launcher: `.agents/skills/agent-readiness/scripts/readiness`
 
-Type the launcher out in full each time. It needs Node 22.14 or newer, on PATH, and no packages. If `node` is missing, put a Node 22.14+ bin directory on PATH for that command. Do not alias the launcher. On this NUC the directory is `~/.local/share/mise/installs/node/22/bin`.
+Type the launcher out in full each time. It needs Node 22.14 or newer, on PATH, and no packages. If `node` is missing, put a Node 22.14+ bin directory on PATH for that command. Do not alias the launcher. A machine-specific path belongs in that repo's `AGENTS.md`.
 
 ## Install
 
@@ -28,16 +28,23 @@ From a slow-part checkout, when the launcher is missing:
 skills/readiness/install.sh <repo>
 ```
 
-That copies the commit in `skills/readiness/PIN`. It will not replace a copy that is already there unless you pass `--force`. Do not edit the copied folder. The seal hashes those files.
+That copies the commit in `skills/readiness/PIN`. It leaves a copy that is already there, unless you pass `--force`. Do not edit the copied folder. The seal hashes those files.
 
 `--from <dir>` copies a tree you already have, and checks that its `RELEASE.json` version matches the pin. Use that in tests. A normal install clones the pin.
 
 ## Run
 
-Follow the vendored skill. Two limits on top:
+Follow the vendored skill. Extra limits:
 
-- Run `docker info` before a sealed audit. If it fails, a container cannot prove Level 1. Ask the person before `--allow-host`. Do not answer the disposable-machine question yourself, and do not record a yes they did not say.
-- `readiness check --layer 0` is the fast static pass. It awards no level. Say that when you report it.
+- Run `docker info` before a sealed audit. This pin refuses Podman (`PODMAN_REFUSED` in `scripts/lib/container.ts`). If `docker info` fails, a container cannot prove Level 1. Ask the person before `--allow-host`. Do not answer the disposable-machine question yourself, and do not record a yes they did not say. On a laptop or an unrecognized Linux box, host mode leaves Level 1 unproved. The vendored skill describes the disposable-machine exception.
+- A sealed audit scores the last commit. Commit first. It ignores a dirty tree, `.agent-readiness/` drafts, and the installed skill copies.
+- `readiness check --layer 0` reads the working tree. It awards no level and writes nothing under `.agent-readiness/`. Say that when you report it.
+- That fast check stops a test command at 45 seconds (`Math.min(45, ...)` in `scripts/lib/check.ts`). A timeout there is the cap. A sealed audit allows 600 seconds (`commandTimeoutSec` in `rubric/2026-12-beta.json` and `rubric/2027-01.json`). Do not shorten the tests to beat the fast check.
+- The audit runs an install command as the host user, with capabilities dropped. `apt-get` cannot lock `/var/lib/apt/lists` from there. Do not put `apt-get` in an install command. Use an image that already has the tools.
+- A component that installs nothing can still fail the lockfile check when its requirements file is empty or comments only. Leave that warning. Do not add a package, a pyproject, or a lockfile to clear it.
+- A wrong scanned command is fixed in a committed `.agent-readiness/policy.json` before the audit. The vendored skill forbids writing that file during the audit. Ask the person.
+
+The report is `.agent-readiness/latest/report.md`.
 
 ## Pack
 
@@ -53,7 +60,7 @@ Depends on: none, or the task that has to land first.
 Gate: me
 ```
 
-For pins, secrets and stale instructions, the sensor is the launcher plus `check --layer 0`. For code, the sensor is the test command the report names. The sensor must not be a file under Owns.
+For pins, secrets and stale instructions, the sensor is the launcher plus `check --layer 0`. For code, the sensor is the test command the report names. That command has to run in a normal worktree. Skip a path the audit creates and then throws away, such as `.readiness-venv/bin/python`. The sensor must not be a file under Owns.
 
 Do not run the repo's install, build or tests in your shell to preview that command. `slow` runs the sensor.
 
